@@ -1,0 +1,35 @@
+# Render Blueprint: one web service (Go API + React build) and one Postgres.
+databases:
+  - name: koya-proposals-db
+    plan: free # Render deletes free databases 30 days after creation
+    ipAllowList: [] # private network only
+
+services:
+  - type: web
+    name: koya-proposals
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: koya-proposals-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      # Render asks for these when you create the Blueprint.
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: SALES_ACCESS_CODE
+        sync: false
+      - key: APPROVER_ACCESS_CODE
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: CLAUDE_MODEL
+        value: claude-opus-5-6
+      - key: DAILY_CLAUDE_LIMIT
+        value: "100"
