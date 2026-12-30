@@ -9,9 +9,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -57,11 +57,20 @@ func sign(secret, payload string) string {
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
+// sessionKey includes the access code, so changing a code signs out everyone who used it.
+func (a *App) sessionKey(role string) string {
+	code := a.cfg.SalesCode
+	if role == roleApprover {
+		code = a.cfg.ApproveCode
+	}
+	return a.cfg.SessionSecret + "\x00" + code
+}
+
 func (a *App) setSession(w http.ResponseWriter, who Actor) {
 	who.Exp = time.Now().Add(sessionLife).Unix()
 	b, _ := json.Marshal(who)
 	payload := base64.RawURLEncoding.EncodeToString(b)
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: payload + "." + sign(a.cfg.SessionSecret, payload), Path: "/",
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: payload + "." + sign(a.sessionKey(who.Role), payload), Path: "/",
 		HttpOnly: true, Secure: strings.HasPrefix(a.cfg.BaseURL, "https://"), SameSite: http.SameSiteLaxMode, MaxAge: int(sessionLife.Seconds())})
 }
 
@@ -71,12 +80,14 @@ func (a *App) session(r *http.Request) (Actor, bool) {
 		return Actor{}, false
 	}
 	payload, sig, ok := strings.Cut(c.Value, ".")
-	if !ok || !hmac.Equal([]byte(sig), []byte(sign(a.cfg.SessionSecret, payload))) {
+	if !ok {
 		return Actor{}, false
 	}
 	b, err := base64.RawURLEncoding.DecodeString(payload)
 	var who Actor
-	if err != nil || json.Unmarshal(b, &who) != nil || time.Now().Unix() > who.Exp {
+	// The role only picks the key. Nothing in the payload is trusted until the signature matches.
+	if err != nil || json.Unmarshal(b, &who) != nil || (who.Role != roleSales && who.Role != roleApprover) ||
+		!hmac.Equal([]byte(sig), []byte(sign(a.sessionKey(who.Role), payload))) || time.Now().Unix() > who.Exp {
 		return Actor{}, false
 	}
 	return who, true
@@ -87,27 +98,32 @@ func sameCode(a, b string) bool {
 	return subtle.ConstantTimeCompare(x[:], y[:]) == 1
 }
 
-// throttle caps wrong access codes across the whole app: 20 per minute.
-type throttle struct {
-	mu    sync.Mutex
-	fails []time.Time
+// Wrong codes are counted per visitor, so one attacker cannot lock everyone out.
+const (
+	loginWindow   = "15 minutes"
+	loginAttempts = 10
+)
+
+func (s *Store) LoginBlocked(ctx context.Context, ip string) (blocked bool, err error) {
+	err = s.db.QueryRow(ctx, `SELECT count(*) >= $2 FROM login_failures WHERE ip=$1 AND created_at > now() - interval '`+loginWindow+`'`, ip, loginAttempts).Scan(&blocked)
+	return
 }
 
-func (t *throttle) blocked() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	keep := t.fails[:0]
-	for _, f := range t.fails {
-		if time.Since(f) < time.Minute {
-			keep = append(keep, f)
-		}
+func (s *Store) LoginFailed(ctx context.Context, ip string) error {
+	if _, err := s.db.Exec(ctx, `DELETE FROM login_failures WHERE created_at < now() - interval '1 day'`); err != nil {
+		return err
 	}
-	t.fails = keep
-	return len(keep) >= 20
+	_, err := s.db.Exec(ctx, `INSERT INTO login_failures (ip) VALUES ($1)`, ip)
+	return err
 }
 
-func (t *throttle) fail() {
-	t.mu.Lock()
-	t.fails = append(t.fails, time.Now())
-	t.mu.Unlock()
+func (a *App) clientIP(r *http.Request) string {
+	ip := ""
+	if a.cfg.ClientIPHeader != "" {
+		ip = strings.TrimSpace(r.Header.Get(a.cfg.ClientIPHeader))
+	}
+	if ip == "" {
+		ip, _, _ = net.SplitHostPort(r.RemoteAddr)
+	}
+	return ip[:min(len(ip), 64)]
 }
