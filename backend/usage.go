@@ -63,9 +63,9 @@ func reserveClaude(ctx context.Context, tx pgx.Tx, cfg Config, proposal, kind, a
 	}
 	switch {
 	case calls >= cfg.DailyClaudeLimit:
-		return 0, &apiError{429, fmt.Sprintf("The app has reached its limit of %d Claude calls in 24 hours.", cfg.DailyClaudeLimit)}
+		return 0, &apiError{429, "The app has reached its daily limit for Claude. You can still write and edit by hand."}
 	case spent >= cfg.DailyClaudeBudget:
-		return 0, &apiError{429, fmt.Sprintf("The app has reached its Claude budget of $%.2f in 24 hours. You can still edit sections by hand.", cfg.DailyClaudeBudget)}
+		return 0, &apiError{429, "The app has reached its daily budget for Claude. You can still write and edit by hand."}
 	case running >= maxClaudeParallel:
 		return 0, &apiError{429, "Claude is busy with other proposals. Try again in a minute."}
 	}
@@ -84,14 +84,9 @@ func (s *Store) FinishClaude(ctx context.Context, id int64, u Usage) error {
 	return err
 }
 
-type usageTotal struct {
-	Calls int     `json:"calls"`
-	Cost  float64 `json:"cost_usd"`
-}
-
-func (s *Store) ClaudeUsage(ctx context.Context) (day, month usageTotal, err error) {
-	err = s.db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE created_at > now() - interval '24 hours'),
-		coalesce(sum(cost_usd) FILTER (WHERE created_at > now() - interval '24 hours'),0), count(*), coalesce(sum(cost_usd),0)
-		FROM claude_calls WHERE created_at > now() - interval '30 days'`).Scan(&day.Calls, &day.Cost, &month.Calls, &month.Cost)
+// ClaudeUsage feeds the server log, so the owner can follow the cost there.
+func (s *Store) ClaudeUsage(ctx context.Context) (day, month float64, err error) {
+	err = s.db.QueryRow(ctx, `SELECT coalesce(sum(cost_usd) FILTER (WHERE created_at > now() - interval '24 hours'),0), coalesce(sum(cost_usd),0)
+		FROM claude_calls WHERE created_at > now() - interval '30 days'`).Scan(&day, &month)
 	return
 }
