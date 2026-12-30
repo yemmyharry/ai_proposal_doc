@@ -6,6 +6,8 @@ const LABELS = {
   generated: ['Proposal generated', 'Generation'],
   section_regenerated: ['Section regenerated', 'Section regeneration'],
   section_edited: ['Section edited', 'Section edit'],
+  started_by_hand: ['Started by hand', 'Starting by hand'],
+  client_email_changed: ['Client email changed', 'Client email change'],
   submitted: ['Submitted for approval', 'Submission'],
   approved: ['Approved', 'Approval'],
   changes_requested: ['Changes requested', 'Change request'],
