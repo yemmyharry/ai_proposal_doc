@@ -3,7 +3,7 @@ import { Link, NavLink, Route, Routes, useNavigate } from 'react-router-dom'
 import { api, when } from './api.js'
 import ClientView from './ClientView.jsx'
 import { eventLabel } from './events.js'
-import LoginForm from './Login.jsx'
+import Account, { Reset, SignIn } from './Login.jsx'
 import NewProposal from './NewProposal.jsx'
 import { Dialog, ErrorNote, FeedbackProvider, Status } from './ui.jsx'
 import Workspace from './Workspace.jsx'
@@ -12,6 +12,7 @@ export default function App() {
   return (
     <Routes>
       <Route path="/p/:token" element={<ClientView />} />
+      <Route path="/reset" element={<Reset />} />
       <Route path="*" element={<FeedbackProvider><Internal /></FeedbackProvider>} />
     </Routes>
   )
@@ -46,7 +47,7 @@ function Internal() {
             <li>Only then can the client see it.</li>
           </ol>
         </section>
-        <section className="card signin"><h2>Sign in to Koya Proposals</h2><LoginForm onDone={load} /></section>
+        <Account onDone={load} />
       </main>
     )
   const sales = me.user.role === 'salesperson'
@@ -69,7 +70,7 @@ function Internal() {
       {expired && (
         <Dialog title="Your session ended" onClose={load} canClose={() => window.confirm('Leave this page? Unsaved text will be lost.')}>
           <p>Sign in again to carry on. Anything you typed is still on the page.</p>
-          <LoginForm as={me.user} onDone={load} />
+          <SignIn as={me.user} onDone={load} />
         </Dialog>
       )}
     </>
@@ -89,7 +90,6 @@ function useFetch(path) {
 }
 
 const PAGE = 50
-const usd = (n) => `$${n.toFixed(2)}`
 const FILTERS = [
   ['open', 'Active'],
   ['writing', 'To finish'],
@@ -171,7 +171,6 @@ function Log() {
   const [failed, setFailed] = useState(false)
   const [limit, setLimit] = useState(PAGE)
   const { data, error } = useFetch(`/log?limit=${limit}${failed ? '&failed' : ''}`)
-  const { data: use } = useFetch('/usage')
   const rows = data?.items || []
   return (
     <main className="page">
@@ -181,11 +180,6 @@ function Log() {
       </header>
       <p className="muted">Every action on every proposal, newest first. Failures keep their cause and a request ID.</p>
       <ErrorNote error={error} />
-      {use && (
-        <p className="usage">
-          <b>Claude cost:</b> about {usd(use.day.cost_usd)} of the {usd(use.budget_usd)} limit in the last 24 hours, and {usd(use.month.cost_usd)} in 30 days ({use.month.calls} {use.month.calls === 1 ? 'request' : 'requests'}).
-        </p>
-      )}
       <label className="check"><input type="checkbox" checked={failed} onChange={(e) => { setFailed(e.target.checked); setLimit(PAGE) }} /> Failures only</label>
       {data && rows.length === 0 && <div className="empty"><p>{failed ? 'No failures logged.' : 'Nothing logged yet.'}</p></div>}
       {rows.length > 0 && (
