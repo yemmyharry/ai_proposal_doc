@@ -117,6 +117,25 @@ var sectionDefs = []sectionDef{
 	{"next_steps", "Next Steps"},
 }
 
+// templateSections fills assets/proposal-template.md from the intake. Whatever the
+// intake does not say is marked, so it cannot be submitted by accident.
+func templateSections(in Intake) map[string]string {
+	or := func(v, what string) string {
+		if v == "" {
+			return "[TO CONFIRM: " + what + "]"
+		}
+		return v
+	}
+	return map[string]string{
+		"introduction":      "Thank you for taking the time to speak with us. Based on our conversation, we have put together this proposal to help " + in.CompanyName + " with the following:\n\n" + in.ClientNeedsSummary + "\n\nThis work supports these goals:\n\n" + or(in.GoalsAndObjectives, "goals and objectives"),
+		"proposed_solution": "### Project Scope\n\n" + or(in.ProjectScope, "project scope") + "\n\n### Recommended Approach\n\n[TO CONFIRM: recommended approach]",
+		"deliverables":      "You can expect the following key deliverables:\n\n" + or(in.RecommendedServices, "deliverables"),
+		"timeline":          "We estimate this project can be completed within:\n\n" + or(in.ProposedTimeline, "timeline"),
+		"pricing":           "The estimated cost for this engagement is:\n\n" + or(in.EstimatedPricing, "pricing") + "\n\nIf your needs change during the project, we will work with you to adjust the scope and pricing.",
+		"next_steps":        "If you are happy with this proposal, we will send over an agreement to formalize the engagement and start the project. You can reach us with any questions.",
+	}
+}
+
 func sectionTitle(key string) (string, bool) {
 	for _, d := range sectionDefs {
 		if d.Key == key {
@@ -178,25 +197,26 @@ type Event struct {
 }
 
 type Proposal struct {
-	ID           string     `json:"id"`
-	Number       int64      `json:"-"`
-	Ref          string     `json:"ref"`
-	ShareToken   string     `json:"-"`
-	Status       string     `json:"status"`
-	Version      int        `json:"version"`
-	Intake       Intake     `json:"intake"`
-	Gaps         []Gap      `json:"gaps"`
-	MaterialUsed []string   `json:"material_used"`
-	Model        string     `json:"model"`
-	CreatedBy    string     `json:"created_by"`
-	SubmittedBy  string     `json:"submitted_by"`
-	ApprovedBy   string     `json:"approved_by"`
-	ApprovedAt   *time.Time `json:"approved_at"`
-	ReviewNote   string     `json:"review_note"`
-	DeliveredAt  *time.Time `json:"delivered_at"`
-	DeliveredVia string     `json:"delivered_via"`
-	DeliveryRef  string     `json:"delivery_ref"`
-	LastError    string     `json:"last_error"`
+	ID            string     `json:"id"`
+	Number        int64      `json:"-"`
+	Ref           string     `json:"ref"`
+	ShareToken    string     `json:"-"`
+	Status        string     `json:"status"`
+	Version       int        `json:"version"`
+	Intake        Intake     `json:"intake"`
+	Gaps          []Gap      `json:"gaps"`
+	MaterialUsed  []string   `json:"material_used"`
+	Model         string     `json:"model"`
+	CreatedBy     string     `json:"created_by"`
+	SubmittedBy   string     `json:"submitted_by"`
+	SubmittedByID string     `json:"submitted_by_id"`
+	ApprovedBy    string     `json:"approved_by"`
+	ApprovedAt    *time.Time `json:"approved_at"`
+	ReviewNote    string     `json:"review_note"`
+	DeliveredAt   *time.Time `json:"delivered_at"`
+	DeliveredVia  string     `json:"delivered_via"`
+	DeliveryRef   string     `json:"delivery_ref"`
+	LastError     string     `json:"last_error"`
 	// Outdated maps a section to the intake fields changed since it was written.
 	Outdated     map[string][]string `json:"outdated"`
 	Archived     bool                `json:"archived"`
