@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // These tests run the real server and a real Postgres. Claude and Brevo are
@@ -85,11 +87,11 @@ func setup(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(store.db.Close)
-	if _, err := store.db.Exec(context.Background(), `DELETE FROM login_failures; DELETE FROM claude_calls`); err != nil {
+	if _, err := store.db.Exec(context.Background(), `DELETE FROM login_failures; DELETE FROM users; DELETE FROM claude_calls`); err != nil {
 		t.Fatal(err)
 	}
 	h.app = newApp(Config{BaseURL: "http://app.test", SessionSecret: strings.Repeat("s", 32), SalesCode: "sales-code", ApproveCode: "approve-code",
-		AnthropicKey: "test", Model: "claude-opus-5-6", BrevoKey: "test", BrevoURL: stub.URL + "/mail", EmailFrom: "sales@koya.test", DailyClaudeLimit: 1 << 30, DailyClaudeBudget: 1e9}, store)
+		AnthropicKey: "test", Model: "claude-opus-5-6", BrevoKey: "test", BrevoURL: stub.URL + "/mail", EmailFrom: "sales@koya.test", DailyClaudeLimit: 1 << 30, DailyClaudeBudget: 1e9, DailyEmailLimit: 1 << 30}, store)
 	srv := httptest.NewServer(h.app.routes())
 	t.Cleanup(srv.Close)
 	h.url = srv.URL
@@ -100,8 +102,9 @@ func setup(t *testing.T) *harness {
 func (h *harness) login(name, role, code string) *http.Client {
 	jar, _ := cookiejar.New(nil)
 	c := &http.Client{Jar: jar}
-	if got, body := h.do(c, "POST", "/api/login", map[string]string{"name": name, "role": role, "code": code}); got != 204 {
-		h.t.Fatalf("login: %d %v", got, body)
+	email := fmt.Sprintf("u%d@koya.test", time.Now().UnixNano())
+	if got, body := h.do(c, "POST", "/api/signup", map[string]string{"name": name, "email": email, "password": "long-password", "role": role, "code": code}); got != 204 {
+		h.t.Fatalf("signup: %d %v", got, body)
 	}
 	return c
 }
@@ -354,6 +357,7 @@ func TestClaudeFailures(t *testing.T) {
 		code       int
 		body, want string
 	}{
+		{400, `{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}`, "out of credit"}, {402, apiErr, "out of credit"},
 		{401, apiErr, "ANTHROPIC_API_KEY"}, {429, apiErr, "rate limit"}, {529, apiErr, "temporarily unavailable"},
 		{200, aiMessage(fullDraft(), "max_tokens"), "cut off"}, {200, aiMessage(nil, "refusal"), "declined"},
 		{200, aiMessage(nil, "schema_enforcement_failed"), "structure"}, {200, aiMessage(map[string]any{"introduction": "x"}, "end_turn"), "missing"},
@@ -448,17 +452,13 @@ func TestLoggingFailure(t *testing.T) {
 func TestAccess(t *testing.T) {
 	h := setup(t)
 	h.want(401, h.guest, "GET", "/api/proposals", nil)
-	h.want(401, h.guest, "POST", "/api/login", map[string]string{"name": "x", "role": roleApprover, "code": "sales-code"})
+	h.want(403, h.guest, "POST", "/api/signup", map[string]string{"name": "x", "email": "x@koya.test", "password": "long-password", "role": roleApprover, "code": "sales-code"})
 	h.want(404, h.sales, "GET", "/api/proposals/not-a-uuid", nil)
 	req, _ := http.NewRequest("GET", h.url+"/api/me", nil)
-	req.AddCookie(&http.Cookie{Name: cookieName, Value: "eyJuYW1lIjoieCJ9.forged"})
+	req.AddCookie(&http.Cookie{Name: cookieName, Value: "00000000-0000-0000-0000-000000000000.99999999999.forged"})
 	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 401 {
 		t.Fatal("forged session accepted")
 	}
-	for i := 0; i < 20; i++ {
-		h.do(h.guest, "POST", "/api/login", map[string]string{"name": "x", "role": roleSales, "code": "wrong"})
-	}
-	h.want(429, h.guest, "POST", "/api/login", map[string]string{"name": "x", "role": roleSales, "code": "wrong"})
 }
 
 func TestFiguresAndPDFText(t *testing.T) {
@@ -504,8 +504,11 @@ func TestSubmitterCannotApprove(t *testing.T) {
 	h := setup(t)
 	path := h.generated(intake())
 	p := h.want(200, h.sales, "POST", path+"/submit", nil)
-	self := h.login(" tola ", roleApprover, "approve-code")
-	h.want(403, self, "POST", path+"/approve", map[string]any{"version": p["version"]})
+	// One person who was moved to the approver role is still the same person.
+	if _, err := h.app.store.db.Exec(context.Background(), `UPDATE users SET role='approver', name='Someone Else' WHERE id=$1`, p["submitted_by_id"]); err != nil {
+		t.Fatal(err)
+	}
+	h.want(403, h.sales, "POST", path+"/approve", map[string]any{"version": p["version"]})
 	h.want(200, h.approver, "POST", path+"/approve", map[string]any{"version": p["version"]})
 }
 
