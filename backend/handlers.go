@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +26,6 @@ type App struct {
 	store  *Store
 	writer *Writer
 	mailer *Mailer
-	logins throttle
 	render func(*Proposal, bool) ([]byte, error)
 }
 
@@ -51,10 +52,42 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// safePath keeps client links out of the server log: whoever has one can open the proposal.
+func safePath(r *http.Request) string {
+	for _, pre := range []string{"/api/public/", "/p/"} {
+		if strings.HasPrefix(r.URL.Path, pre) {
+			return pre + "…"
+		}
+	}
+	return r.URL.Path
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (s *statusWriter) WriteHeader(c int) {
+	if s.code == 0 {
+		s.code = c
+	}
+	s.ResponseWriter.WriteHeader(c)
+}
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
 type handler func(http.ResponseWriter, *http.Request) error
 
 func (a *App) wrap(h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				slog.Error("panic", "path", safePath(r), "error", fmt.Sprint(v), "stack", string(debug.Stack()), "request_id", requestID(r.Context()))
+				writeJSON(w, 500, map[string]string{"error": "Something went wrong on the server.", "request_id": requestID(r.Context())})
+			}
+		}()
 		err := h(w, r)
 		if err == nil {
 			return
@@ -68,7 +101,7 @@ func (a *App) wrap(h handler) http.HandlerFunc {
 		case errors.As(err, &big):
 			code, msg = 413, "The upload is too large."
 		default:
-			slog.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err, "request_id", requestID(r.Context()))
+			slog.Error("request failed", "method", r.Method, "path", safePath(r), "error", err, "request_id", requestID(r.Context()))
 		}
 		writeJSON(w, code, map[string]string{"error": msg, "request_id": requestID(r.Context())})
 	}
@@ -119,6 +152,7 @@ func (a *App) routes() http.Handler {
 	m.HandleFunc("GET /api/proposals/{id}/pdf", a.auth("", a.pdf))
 	m.HandleFunc("GET /api/proposals/{id}/sections/{key}/revisions", a.auth("", a.revisions))
 	m.HandleFunc("GET /api/log", a.auth("", a.log))
+	m.HandleFunc("GET /api/usage", a.auth("", a.usage))
 	m.HandleFunc("GET /api/log.csv", a.auth("", a.logCSV))
 
 	m.HandleFunc("POST /api/proposals", a.auth(roleSales, a.create))
@@ -144,14 +178,18 @@ func (a *App) routes() http.Handler {
 	m.HandleFunc("/api/", a.wrap(func(http.ResponseWriter, *http.Request) error { return notFound("Not found.") }))
 	m.HandleFunc("/", a.static)
 
+	guarded := http.NewCrossOriginProtection().Handler(m) // other sites cannot act for a signed-in user
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := newRequestID()
+		id, start := newRequestID(), time.Now()
 		h := w.Header()
 		h.Set("X-Request-Id", id)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "SAMEORIGIN")
 		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'self'; base-uri 'none'; form-action 'self'")
+		if strings.HasPrefix(a.cfg.BaseURL, "https://") {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}
@@ -159,7 +197,11 @@ func (a *App) routes() http.Handler {
 			h.Set("X-Robots-Tag", "noindex")
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 26<<20)
-		m.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), keyRequest, id)))
+		sw := &statusWriter{ResponseWriter: w}
+		guarded.ServeHTTP(sw, r.WithContext(context.WithValue(r.Context(), keyRequest, id)))
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			slog.Info("request", "method", r.Method, "path", safePath(r), "status", max(sw.code, 200), "ms", time.Since(start).Milliseconds(), "request_id", id)
+		}
 	})
 }
 
@@ -206,11 +248,17 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) error {
 	if !ok {
 		return badRequest("Choose a role.")
 	}
-	if a.logins.blocked() {
-		return &apiError{429, "Too many wrong codes. Wait a minute and try again."}
+	ip := a.clientIP(r)
+	if blocked, err := a.store.LoginBlocked(r.Context(), ip); err != nil {
+		return err
+	} else if blocked {
+		return &apiError{429, "Too many wrong codes. Wait 15 minutes and try again."}
 	}
 	if !sameCode(strings.TrimSpace(in.Code), want) {
-		a.logins.fail()
+		if err := a.store.LoginFailed(r.Context(), ip); err != nil {
+			return err
+		}
+		slog.Warn("wrong access code", "role", in.Role, "ip", ip, "request_id", requestID(r.Context()))
 		return &apiError{401, "That access code is not right for this role."}
 	}
 	a.setSession(w, Actor{Name: in.Name, Role: in.Role})
@@ -225,7 +273,7 @@ func (a *App) view(w http.ResponseWriter, r *http.Request, id string) error {
 	if err != nil {
 		return err
 	}
-	events, err := a.store.Events(ctx, p.ID, 100)
+	events, err := a.store.Events(ctx, p.ID, 100, false)
 	if err != nil {
 		return err
 	}
@@ -238,7 +286,7 @@ func (a *App) view(w http.ResponseWriter, r *http.Request, id string) error {
 	}
 	hasPDF := false
 	for _, m := range p.Materials {
-		hasPDF = hasPDF || m.Kind == "pdf"
+		hasPDF = hasPDF || (m.Kind == "pdf" && m.Text == "")
 	}
 	link := a.link(p)
 	out := struct {
@@ -248,7 +296,7 @@ func (a *App) view(w http.ResponseWriter, r *http.Request, id string) error {
 		Blank        []map[string]string `json:"blank_fields"`
 		Blockers     []string            `json:"blockers"`
 		Figures      []figureWarning     `json:"unsupported_figures"`
-		HasPDF       bool                `json:"has_pdf_material"`
+		HasPDF       bool                `json:"has_unsearched_pdf"`
 		Events       []Event             `json:"events"`
 		ClientLink   string              `json:"client_link,omitempty"`
 		EmailPreview map[string]string   `json:"email_preview,omitempty"`
@@ -266,11 +314,45 @@ func (a *App) view(w http.ResponseWriter, r *http.Request, id string) error {
 func (a *App) link(p *Proposal) string { return a.cfg.BaseURL + "/p/" + p.ShareToken }
 
 func (a *App) list(w http.ResponseWriter, r *http.Request) error {
-	ps, err := a.store.List(r.Context())
+	q := r.URL.Query()
+	tab := q.Get("tab")
+	if tab == "" {
+		tab = "open"
+	}
+	if listWhere[tab] == "" {
+		return badRequest("There is no such list.")
+	}
+	if len(q.Get("q")) > 200 {
+		return badRequest("Keep the search under 200 characters.")
+	}
+	limit := pageSize(r)
+	ps, err := a.store.List(r.Context(), tab, q.Get("q"), limit+1)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, ps)
+	counts, err := a.store.Counts(r.Context())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, map[string]any{"items": ps[:min(len(ps), limit)], "more": len(ps) > limit, "counts": counts})
+	return nil
+}
+
+// pageSize reads ?limit=, which grows as the user asks for more.
+func pageSize(r *http.Request) int {
+	n, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || n < 1 {
+		return 50
+	}
+	return min(n, 1000)
+}
+
+func (a *App) usage(w http.ResponseWriter, r *http.Request) error {
+	day, month, err := a.store.ClaudeUsage(r.Context())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, map[string]any{"day": day, "month": month, "budget_usd": a.cfg.DailyClaudeBudget, "limit": a.cfg.DailyClaudeLimit, "model": a.cfg.Model})
 	return nil
 }
 
@@ -418,21 +500,22 @@ func (a *App) removeMaterial(w http.ResponseWriter, r *http.Request) error {
 // withClaude claims the proposal, runs a Claude call outside any transaction,
 // and saves the result or the failure. It keeps going if the browser goes away.
 func (a *App) withClaude(w http.ResponseWriter, r *http.Request, version int, failType string,
-	check func(*Proposal) error, work func(context.Context, *Proposal) (func(pgx.Tx, *Proposal) (entry, error), error)) error {
+	check func(*Proposal) error, work func(context.Context, *Proposal, *Usage) (func(pgx.Tx, *Proposal) (entry, error), error)) error {
 	id, who := r.PathValue("id"), actorOf(r.Context())
-	n, err := a.store.ClaudeCallsToday(r.Context())
-	if err != nil {
-		return err
-	}
-	if n >= a.cfg.DailyClaudeLimit {
-		return &apiError{429, fmt.Sprintf("The app has reached its limit of %d Claude calls in 24 hours.", a.cfg.DailyClaudeLimit)}
-	}
 	var snap *Proposal
-	if err := a.store.Mutate(r.Context(), who, id, version, func(_ pgx.Tx, p *Proposal) (entry, error) {
+	var call int64
+	if err := a.store.Mutate(r.Context(), who, id, version, func(tx pgx.Tx, p *Proposal) (entry, error) {
 		if err := p.requireEditable(); err != nil {
 			return entry{}, err
 		}
 		if err := check(p); err != nil {
+			return entry{}, err
+		}
+		if err := loadFiles(r.Context(), tx, p); err != nil {
+			return entry{}, err
+		}
+		var err error
+		if call, err = reserveClaude(r.Context(), tx, a.cfg, p.ID, failType, who.Name); err != nil {
 			return entry{}, err
 		}
 		now := time.Now()
@@ -445,7 +528,12 @@ func (a *App) withClaude(w http.ResponseWriter, r *http.Request, version int, fa
 	ctx := context.WithoutCancel(r.Context())
 	callCtx, cancel := context.WithTimeout(ctx, generateWindow-time.Minute)
 	defer cancel()
-	apply, err := work(callCtx, snap)
+	var used Usage
+	apply, err := work(callCtx, snap, &used)
+	if uerr := a.store.FinishClaude(ctx, call, used); uerr != nil {
+		slog.Error("could not record Claude usage", "proposal", id, "cost_usd", used.Cost, "error", uerr) // the cautious estimate stays
+	}
+	slog.Info("claude", "proposal", id, "kind", failType, "model", used.Model, "input_tokens", used.In, "output_tokens", used.Out, "cost_usd", used.Cost)
 	if err == nil {
 		err = a.store.Mutate(ctx, who, id, 0, func(tx pgx.Tx, p *Proposal) (entry, error) {
 			p.GeneratingAt, p.LastError = nil, ""
@@ -472,8 +560,8 @@ func (a *App) generate(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return a.withClaude(w, r, in.Version, "generated", func(p *Proposal) error { return p.Intake.validate() },
-		func(ctx context.Context, snap *Proposal) (func(pgx.Tx, *Proposal) (entry, error), error) {
-			res, err := a.writer.Draft(ctx, snap)
+		func(ctx context.Context, snap *Proposal, u *Usage) (func(pgx.Tx, *Proposal) (entry, error), error) {
+			res, err := a.writer.Draft(ctx, snap, u)
 			if err != nil {
 				return nil, err
 			}
@@ -485,7 +573,7 @@ func (a *App) generate(w http.ResponseWriter, r *http.Request) error {
 					}
 				}
 				p.Gaps, p.MaterialUsed, p.Model = res.Gaps, res.MaterialUsed, res.Model
-				return entry{"generated", fmt.Sprintf("%s, open questions: %d", res.Model, len(res.Gaps))}, nil
+				return entry{"generated", fmt.Sprintf("%s, open questions: %d, about $%.3f", res.Model, len(res.Gaps), u.Cost)}, nil
 			}, nil
 		})
 }
@@ -522,8 +610,8 @@ func (a *App) regenerate(w http.ResponseWriter, r *http.Request) error {
 			return conflict("Generate the full proposal first.")
 		}
 		return nil
-	}, func(ctx context.Context, snap *Proposal) (func(pgx.Tx, *Proposal) (entry, error), error) {
-		content, gaps, err := a.writer.Section(ctx, snap, key, in.Instruction)
+	}, func(ctx context.Context, snap *Proposal, u *Usage) (func(pgx.Tx, *Proposal) (entry, error), error) {
+		content, gaps, err := a.writer.Section(ctx, snap, key, in.Instruction, u)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", title, err)
 		}
@@ -661,6 +749,9 @@ func (a *App) duplicate(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := loadFiles(r.Context(), a.store.db, p); err != nil {
+		return err
+	}
 	who := actorOf(r.Context())
 	id, err := a.store.Create(r.Context(), who, p.Intake, p.Materials, "Copied from "+p.Ref)
 	if err != nil {
@@ -771,6 +862,9 @@ func (a *App) send(w http.ResponseWriter, r *http.Request) error {
 	var in struct{ Version int }
 	if err := decode(r, &in); err != nil {
 		return err
+	}
+	if u, err := url.Parse(a.cfg.BaseURL); err != nil || (isLocal(u.Host) && !isLocal(r.Host)) {
+		return conflict("The app does not know its public address, so the client could not open the link. Set APP_BASE_URL on the server first.")
 	}
 	id, who := r.PathValue("id"), actorOf(r.Context())
 	var snap *Proposal
@@ -925,11 +1019,12 @@ func (a *App) publicPDF(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (a *App) log(w http.ResponseWriter, r *http.Request) error {
-	ev, err := a.store.Events(r.Context(), "", 500)
+	limit := pageSize(r)
+	ev, err := a.store.Events(r.Context(), "", limit+1, r.URL.Query().Has("failed"))
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, ev)
+	writeJSON(w, 200, map[string]any{"items": ev[:min(len(ev), limit)], "more": len(ev) > limit})
 	return nil
 }
 
@@ -942,10 +1037,6 @@ func csvSafe(s string) string {
 }
 
 func (a *App) logCSV(w http.ResponseWriter, r *http.Request) error {
-	ps, err := a.store.List(r.Context())
-	if err != nil {
-		return err
-	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="koya-proposal-log.csv"`)
 	cw := csv.NewWriter(w)
@@ -956,14 +1047,19 @@ func (a *App) logCSV(w http.ResponseWriter, r *http.Request) error {
 		}
 		return t.UTC().Format(time.RFC3339)
 	}
-	for _, p := range ps {
+	err := a.store.Each(r.Context(), func(p *Proposal) error {
 		row := []string{p.Ref, p.Intake.ClientName, p.Intake.CompanyName, p.Intake.ClientEmail, p.Intake.SalespersonName, p.Intake.DateOfCall,
 			p.Intake.EstimatedPricing, p.Status, ts(&p.CreatedAt), p.ApprovedBy, ts(p.ApprovedAt), ts(p.DeliveredAt), p.DeliveredVia, p.DeliveryRef, p.LastError}
 		for i := range row {
 			row[i] = csvSafe(row[i])
 		}
-		cw.Write(row)
+		return cw.Write(row)
+	})
+	if err != nil {
+		// Part of the file is already out, so break the download instead of passing it off as complete.
+		slog.Error("CSV export failed", "error", err, "request_id", requestID(r.Context()))
+		panic(http.ErrAbortHandler)
 	}
 	cw.Flush()
-	return cw.Error()
+	return nil
 }
