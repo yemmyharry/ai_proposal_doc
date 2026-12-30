@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"strings"
 	"sync"
@@ -76,15 +77,22 @@ func TestClaudeSpendingIsRecordedAndCapped(t *testing.T) {
 	}
 	h := setup(t)
 	path := h.generated(intake())
-	use := h.want(200, h.sales, "GET", "/api/usage", nil)["day"].(map[string]any)
-	if c := use["cost_usd"].(float64); use["calls"] != 1.0 || c <= 0 || c > 0.001 { // the stub reports one token each way
-		t.Fatalf("usage %v", use)
+	spent := func() float64 {
+		day, _, err := h.app.store.ClaudeUsage(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return day
+	}
+	first := spent() // the stub reports one token each way
+	if first <= 0 || first > 0.001 {
+		t.Fatalf("spent %v", first)
 	}
 	// Failed requests cost money too.
 	h.claude = func(string) (int, string) { return 200, aiMessage(fullDraft(), "max_tokens") }
 	h.want(502, h.sales, "POST", path+"/generate", nil)
-	if use = h.want(200, h.sales, "GET", "/api/usage", nil)["day"].(map[string]any); use["calls"] != 2.0 {
-		t.Fatalf("usage %v", use)
+	if spent() <= first {
+		t.Fatal("a failed request was not counted")
 	}
 	h.app.cfg.DailyClaudeBudget = 0
 	if p := h.want(429, h.sales, "POST", path+"/generate", nil); !strings.Contains(p["error"].(string), "budget") {
@@ -159,8 +167,9 @@ func TestListIsPagedAndSearchedOnTheServer(t *testing.T) {
 func TestSignInLimitsArePerVisitor(t *testing.T) {
 	h := setup(t)
 	h.app.cfg.ClientIPHeader = "X-Real-IP"
-	try := func(ip, code string) int {
-		b, _ := json.Marshal(map[string]string{"name": "x", "role": roleSales, "code": code})
+	email := h.want(200, h.sales, "GET", "/api/me", nil)["user"].(map[string]any)["email"]
+	try := func(ip, password string) int {
+		b, _ := json.Marshal(map[string]any{"email": email, "password": password})
 		req, _ := http.NewRequest("POST", h.url+"/api/login", bytes.NewReader(b))
 		req.Header.Set("X-Real-IP", ip)
 		res, err := http.DefaultClient.Do(req)
@@ -171,23 +180,101 @@ func TestSignInLimitsArePerVisitor(t *testing.T) {
 		return res.StatusCode
 	}
 	for range loginAttempts {
-		try("203.0.113.1", "wrong")
+		if try("203.0.113.1", "wrong") != 401 {
+			t.Fatal("wrong password accepted")
+		}
 	}
-	if a, b := try("203.0.113.1", "sales-code"), try("203.0.113.2", "sales-code"); a != 429 || b != 204 {
+	if a, b := try("203.0.113.1", "long-password"), try("203.0.113.2", "long-password"); a != 429 || b != 204 {
 		t.Fatalf("attacker got %d, colleague got %d", a, b)
 	}
 }
 
-func TestSessionsAndCrossSiteRequests(t *testing.T) {
+func TestCrossSiteRequestsAreRefused(t *testing.T) {
 	h := setup(t)
 	req, _ := http.NewRequest("POST", h.url+"/api/logout", nil)
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 403 {
 		t.Fatalf("cross-site request got %d", res.StatusCode)
 	}
-	h.app.cfg.SalesCode = "new-sales-code"
-	h.want(401, h.sales, "GET", "/api/me", nil)
-	h.want(200, h.approver, "GET", "/api/me", nil)
+}
+
+func TestAccounts(t *testing.T) {
+	h := setup(t)
+	form := func(email, password, role string) map[string]string {
+		return map[string]string{"name": "Ada", "email": email, "password": password, "role": role}
+	}
+	h.want(403, h.guest, "POST", "/api/signup", form("a@koya.test", "long-password", roleSales)) // no invite code
+	h.app.cfg.OpenSignup = true
+	h.want(400, h.guest, "POST", "/api/signup", form("a@koya.test", "short", roleSales))
+	h.want(400, h.guest, "POST", "/api/signup", form("a@koya.test", strings.Repeat("x", 73), roleSales))
+	h.want(400, h.guest, "POST", "/api/signup", form("a@koya.test", "long-password", "admin"))
+	h.want(204, h.guest, "POST", "/api/signup", form("A@Koya.test ", "long-password", roleSales))
+	h.want(409, h.guest, "POST", "/api/signup", form("a@koya.test", "long-password", roleApprover))
+	jar, _ := cookiejar.New(nil)
+	ada := &http.Client{Jar: jar}
+	h.want(204, ada, "POST", "/api/login", map[string]string{"email": "a@KOYA.test", "password": "long-password"})
+	if raw := h.want(200, ada, "GET", "/api/me", nil)["_raw"].(string); strings.Contains(raw, "$2a$") {
+		t.Fatal("password hash leaked")
+	}
+
+	// Reset: same answer for unknown emails, one use, and old sessions end.
+	h.want(204, h.guest, "POST", "/api/forgot", map[string]string{"email": "nobody@koya.test"})
+	h.want(204, h.guest, "POST", "/api/forgot", map[string]string{"email": "a@koya.test"})
+	mail := func() string { h.mu.Lock(); defer h.mu.Unlock(); return strings.Join(h.mails, "") }
+	for i := 0; mail() == "" && i < 100; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, token, ok := strings.Cut(mail(), "/reset#")
+	if !ok || strings.Contains(mail(), "nobody") || strings.Contains(mail(), "attachment") {
+		t.Fatalf("reset email: %s", mail())
+	}
+	token = token[:strings.IndexAny(token, "\\\"<")]
+	h.want(400, h.guest, "POST", "/api/reset", map[string]string{"token": token + "x", "password": "new-password"})
+	h.want(204, h.guest, "POST", "/api/reset", map[string]string{"token": token, "password": "new-password"})
+	h.want(400, h.guest, "POST", "/api/reset", map[string]string{"token": token, "password": "other-password"})
+	h.want(401, ada, "GET", "/api/me", nil)
+	h.want(204, ada, "POST", "/api/login", map[string]string{"email": "a@koya.test", "password": "new-password"})
+
+	// Switching an account off works at once.
+	h.app.store.db.Exec(context.Background(), `UPDATE users SET active=false WHERE email='a@koya.test'`)
+	h.want(401, ada, "GET", "/api/me", nil)
+	h.want(401, ada, "POST", "/api/login", map[string]string{"email": "a@koya.test", "password": "new-password"})
+}
+
+func TestClientEmailCanChangeUntilSent(t *testing.T) {
+	h := setup(t)
+	path := h.approved()
+	h.want(400, h.sales, "PUT", path+"/client-email", map[string]string{"email": "nope"})
+	h.want(403, h.approver, "PUT", path+"/client-email", map[string]string{"email": "real@acme.test"})
+	p := h.want(200, h.sales, "PUT", path+"/client-email", map[string]string{"email": "real@acme.test"})
+	if p["status"] != "approved" || !hasEvent(p, "client_email_changed", "ok") {
+		t.Fatalf("status %v", p["status"])
+	}
+	h.app.cfg.DailyEmailLimit = 0
+	h.want(409, h.sales, "POST", path+"/send", nil)
+	h.app.cfg.DailyEmailLimit = 1 << 30
+	h.want(200, h.sales, "POST", path+"/send", nil)
+	if len(h.mails) != 1 || !strings.Contains(h.mails[0], "real@acme.test") || strings.Contains(h.mails[0], "ada@acme.test") {
+		t.Fatalf("mails %v", len(h.mails))
+	}
+	h.want(409, h.sales, "PUT", path+"/client-email", map[string]string{"email": "late@acme.test"})
+}
+
+func TestWritingByHandWithoutClaude(t *testing.T) {
+	h := setup(t)
+	in := intake()
+	delete(in, "estimated_pricing")
+	_, p := h.create(in, nil)
+	path := "/api/proposals/" + p["id"].(string)
+	p = h.want(200, h.sales, "POST", path+"/by-hand", nil)
+	if len(p["sections"].([]any)) != 6 || !strings.Contains(section(p, "timeline"), "6 weeks") || !strings.Contains(section(p, "pricing"), "[TO CONFIRM") || len(h.claudeBodies) != 0 {
+		t.Fatal(p["sections"])
+	}
+	h.want(409, h.sales, "POST", path+"/submit", nil)
+	h.want(409, h.sales, "POST", path+"/by-hand", nil) // never overwrites a draft
+	h.want(200, h.sales, "PUT", path+"/sections/pricing", map[string]string{"content": "$12,000."})
+	h.want(200, h.sales, "PUT", path+"/sections/proposed_solution", map[string]string{"content": "A portal."})
+	h.want(200, h.sales, "POST", path+"/submit", nil)
 }
 
 func TestPublicAddress(t *testing.T) {
