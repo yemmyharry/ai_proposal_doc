@@ -109,6 +109,7 @@ The Log page shows the cost of the last 24 hours and 30 days, and each draft's l
 | **Delivery** | |
 | Someone double-clicks Send | Sends one email |
 | Brevo does not answer | Says the email may have gone out, so nobody sends it twice by accident |
+| Brevo rejects the email | Keeps the proposal approved, shows the reason and lets you send it again |
 | The email goes out but saving fails | Says not to resend, and gives the message ID |
 | The app does not know its public address | Refuses to email a link the client could not open |
 | It went to the wrong person | The salesperson can turn off the link |
@@ -126,6 +127,7 @@ The server keeps no state in memory, so you can run several instances against on
 
 - **Backups:** everything, including uploads and approved PDFs, is in Postgres. Turn on your host's daily backups and try a restore.
 - **Monitoring:** point an uptime check at `/healthz`, which also tests the database. Logs are JSON, and every error a user sees has a request ID you can search for.
+- **Brevo IP blocking:** Brevo can refuse requests from addresses it does not know, and your host may change the server's address. For real use, get a fixed outgoing IP and authorize it in Brevo under **Security > Authorized IPs**.
 - **Updates:** database changes are applied on start and are safe to repeat.
 
 ## Known limits
