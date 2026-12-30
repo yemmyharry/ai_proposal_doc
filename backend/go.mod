@@ -6,6 +6,7 @@ require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.27.0
 	github.com/go-pdf/fpdf v0.9.0
 	github.com/jackc/pgx/v5 v5.14.1
+	github.com/ledongthuc/pdf v0.0.0-20261209143936-5d80f2d4399e
 	golang.org/x/image v0.49.0
 )
 
