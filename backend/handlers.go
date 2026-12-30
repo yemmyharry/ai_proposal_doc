@@ -111,7 +111,10 @@ func (a *App) wrap(h handler) http.HandlerFunc {
 // attempt by anyone else is logged against the proposal.
 func (a *App) auth(role string, h handler) http.HandlerFunc {
 	return a.wrap(func(w http.ResponseWriter, r *http.Request) error {
-		who, ok := a.session(r)
+		who, ok, err := a.session(r)
+		if err != nil {
+			return err
+		}
 		if !ok {
 			return &apiError{401, "Sign in to continue."}
 		}
@@ -138,7 +141,11 @@ func (a *App) routes() http.Handler {
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 		return nil
 	}))
+	m.HandleFunc("GET /api/signup", a.wrap(a.signupInfo))
+	m.HandleFunc("POST /api/signup", a.wrap(a.signup))
 	m.HandleFunc("POST /api/login", a.wrap(a.login))
+	m.HandleFunc("POST /api/forgot", a.wrap(a.forgot))
+	m.HandleFunc("POST /api/reset", a.wrap(a.reset))
 	m.HandleFunc("POST /api/logout", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/", MaxAge: -1, HttpOnly: true})
 		w.WriteHeader(204)
@@ -152,7 +159,6 @@ func (a *App) routes() http.Handler {
 	m.HandleFunc("GET /api/proposals/{id}/pdf", a.auth("", a.pdf))
 	m.HandleFunc("GET /api/proposals/{id}/sections/{key}/revisions", a.auth("", a.revisions))
 	m.HandleFunc("GET /api/log", a.auth("", a.log))
-	m.HandleFunc("GET /api/usage", a.auth("", a.usage))
 	m.HandleFunc("GET /api/log.csv", a.auth("", a.logCSV))
 
 	m.HandleFunc("POST /api/proposals", a.auth(roleSales, a.create))
@@ -160,6 +166,8 @@ func (a *App) routes() http.Handler {
 	m.HandleFunc("POST /api/proposals/{id}/materials", a.auth(roleSales, a.addMaterials))
 	m.HandleFunc("DELETE /api/proposals/{id}/materials/{mid}", a.auth(roleSales, a.removeMaterial))
 	m.HandleFunc("POST /api/proposals/{id}/generate", a.auth(roleSales, a.generate))
+	m.HandleFunc("POST /api/proposals/{id}/by-hand", a.auth(roleSales, a.byHand))
+	m.HandleFunc("PUT /api/proposals/{id}/client-email", a.auth(roleSales, a.clientEmail))
 	m.HandleFunc("PUT /api/proposals/{id}/sections/{key}", a.auth(roleSales, a.editSection))
 	m.HandleFunc("POST /api/proposals/{id}/sections/{key}/regenerate", a.auth(roleSales, a.regenerate))
 	m.HandleFunc("POST /api/proposals/{id}/submit", a.auth(roleSales, a.submit))
@@ -232,37 +240,6 @@ func decode(r *http.Request, v any) error {
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil && !errors.Is(err, io.EOF) {
 		return badRequest("The request could not be read.")
 	}
-	return nil
-}
-
-func (a *App) login(w http.ResponseWriter, r *http.Request) error {
-	var in struct{ Name, Role, Code string }
-	if err := decode(r, &in); err != nil {
-		return err
-	}
-	in.Name = strings.TrimSpace(in.Name)
-	if in.Name == "" || len(in.Name) > 80 {
-		return badRequest("Enter your name.")
-	}
-	want, ok := map[string]string{roleSales: a.cfg.SalesCode, roleApprover: a.cfg.ApproveCode}[in.Role]
-	if !ok {
-		return badRequest("Choose a role.")
-	}
-	ip := a.clientIP(r)
-	if blocked, err := a.store.LoginBlocked(r.Context(), ip); err != nil {
-		return err
-	} else if blocked {
-		return &apiError{429, "Too many wrong codes. Wait 15 minutes and try again."}
-	}
-	if !sameCode(strings.TrimSpace(in.Code), want) {
-		if err := a.store.LoginFailed(r.Context(), ip); err != nil {
-			return err
-		}
-		slog.Warn("wrong access code", "role", in.Role, "ip", ip, "request_id", requestID(r.Context()))
-		return &apiError{401, "That access code is not right for this role."}
-	}
-	a.setSession(w, Actor{Name: in.Name, Role: in.Role})
-	w.WriteHeader(204)
 	return nil
 }
 
@@ -345,15 +322,6 @@ func pageSize(r *http.Request) int {
 		return 50
 	}
 	return min(n, 1000)
-}
-
-func (a *App) usage(w http.ResponseWriter, r *http.Request) error {
-	day, month, err := a.store.ClaudeUsage(r.Context())
-	if err != nil {
-		return err
-	}
-	writeJSON(w, 200, map[string]any{"day": day, "month": month, "budget_usd": a.cfg.DailyClaudeBudget, "limit": a.cfg.DailyClaudeLimit, "model": a.cfg.Model})
-	return nil
 }
 
 func (a *App) show(w http.ResponseWriter, r *http.Request) error {
@@ -533,7 +501,8 @@ func (a *App) withClaude(w http.ResponseWriter, r *http.Request, version int, fa
 	if uerr := a.store.FinishClaude(ctx, call, used); uerr != nil {
 		slog.Error("could not record Claude usage", "proposal", id, "cost_usd", used.Cost, "error", uerr) // the cautious estimate stays
 	}
-	slog.Info("claude", "proposal", id, "kind", failType, "model", used.Model, "input_tokens", used.In, "output_tokens", used.Out, "cost_usd", used.Cost)
+	day, month, _ := a.store.ClaudeUsage(ctx)
+	slog.Info("claude", "last_24h_usd", day, "last_30d_usd", month, "proposal", id, "kind", failType, "model", used.Model, "input_tokens", used.In, "output_tokens", used.Out, "cost_usd", used.Cost)
 	if err == nil {
 		err = a.store.Mutate(ctx, who, id, 0, func(tx pgx.Tx, p *Proposal) (entry, error) {
 			p.GeneratingAt, p.LastError = nil, ""
@@ -573,7 +542,7 @@ func (a *App) generate(w http.ResponseWriter, r *http.Request) error {
 					}
 				}
 				p.Gaps, p.MaterialUsed, p.Model = res.Gaps, res.MaterialUsed, res.Model
-				return entry{"generated", fmt.Sprintf("%s, open questions: %d, about $%.3f", res.Model, len(res.Gaps), u.Cost)}, nil
+				return entry{"generated", fmt.Sprintf("%s, open questions: %d", res.Model, len(res.Gaps))}, nil
 			}, nil
 		})
 }
@@ -688,7 +657,8 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request) error {
 		if b := blockers(p); len(b) > 0 {
 			return entry{}, conflict("Not ready for approval. %s", strings.Join(b, " "))
 		}
-		p.Status, p.SubmittedBy, p.ReviewNote = statusInReview, actorOf(r.Context()).Name, ""
+		who := actorOf(r.Context())
+		p.Status, p.SubmittedBy, p.SubmittedByID, p.ReviewNote = statusInReview, who.Name, who.ID, ""
 		return entry{"submitted", ""}, nil
 	})
 }
@@ -709,7 +679,7 @@ func (a *App) approve(w http.ResponseWriter, r *http.Request) error {
 		if p.Status != statusInReview {
 			return entry{}, conflict("This proposal is not waiting for approval.")
 		}
-		if samePerson(who.Name, p.SubmittedBy) {
+		if who.ID == p.SubmittedByID || (p.SubmittedByID == "" && samePerson(who.Name, p.SubmittedBy)) {
 			return entry{}, forbidden("%s submitted this proposal, so someone else has to approve it.", p.SubmittedBy)
 		}
 		if b := blockers(p); len(b) > 0 {
@@ -853,8 +823,74 @@ func (a *App) reopen(w http.ResponseWriter, r *http.Request) error {
 		if p.sending() {
 			return entry{}, conflict("This proposal is being sent right now.")
 		}
-		p.Status, p.ApprovedBy, p.ApprovedAt, p.SubmittedBy, p.LastError = statusDraft, "", nil, "", ""
+		p.Status, p.ApprovedBy, p.ApprovedAt, p.SubmittedBy, p.SubmittedByID, p.LastError = statusDraft, "", nil, "", "", ""
 		return entry{"reopened", "Approval withdrawn"}, nil
+	})
+}
+
+// publicAddress refuses to email links that only work on the server itself.
+func (a *App) publicAddress(r *http.Request) error {
+	if u, err := url.Parse(a.cfg.BaseURL); err != nil || (isLocal(u.Host) && !isLocal(r.Host)) {
+		return conflict("The app does not know its public address, so nobody could open the link. Set APP_BASE_URL on the server first.")
+	}
+	return nil
+}
+
+// clientEmail changes only where the proposal goes. The approved document does
+// not contain the address, so the approval stands. The change is logged.
+func (a *App) clientEmail(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Version int
+		Email   string
+	}
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	in.Email = strings.TrimSpace(in.Email)
+	if !validEmail(in.Email) {
+		return badRequest("Enter a valid email address for the client.")
+	}
+	return a.change(w, r, in.Version, func(_ pgx.Tx, p *Proposal) (entry, error) {
+		if p.Status == statusSent {
+			return entry{}, conflict("This proposal has already been delivered. Make a copy to send it to someone else.")
+		}
+		if p.sending() || p.generating() {
+			return entry{}, conflict("Wait for the current step to finish.")
+		}
+		old := p.Intake.ClientEmail
+		if old == in.Email {
+			return entry{}, nil
+		}
+		if old == "" {
+			old = "none"
+		}
+		p.Intake.ClientEmail = in.Email
+		return entry{"client_email_changed", old + " to " + in.Email}, nil
+	})
+}
+
+// byHand starts a draft from the company template, so work can go on when
+// Claude is unavailable or out of credit.
+func (a *App) byHand(w http.ResponseWriter, r *http.Request) error {
+	var in struct{ Version int }
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	return a.change(w, r, in.Version, func(tx pgx.Tx, p *Proposal) (entry, error) {
+		if err := p.requireEditable(); err != nil {
+			return entry{}, err
+		}
+		if len(p.Sections) > 0 {
+			return entry{}, conflict("This proposal already has a draft.")
+		}
+		who := actorOf(r.Context()).Name
+		for key, text := range templateSections(p.Intake) {
+			if err := saveSection(r.Context(), tx, p, key, text, "edited", who); err != nil {
+				return entry{}, err
+			}
+		}
+		p.LastError = ""
+		return entry{"started_by_hand", ""}, nil
 	})
 }
 
@@ -863,12 +899,12 @@ func (a *App) send(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(r, &in); err != nil {
 		return err
 	}
-	if u, err := url.Parse(a.cfg.BaseURL); err != nil || (isLocal(u.Host) && !isLocal(r.Host)) {
-		return conflict("The app does not know its public address, so the client could not open the link. Set APP_BASE_URL on the server first.")
+	if err := a.publicAddress(r); err != nil {
+		return err
 	}
 	id, who := r.PathValue("id"), actorOf(r.Context())
 	var snap *Proposal
-	if err := a.store.Mutate(r.Context(), who, id, in.Version, func(_ pgx.Tx, p *Proposal) (entry, error) {
+	if err := a.store.Mutate(r.Context(), who, id, in.Version, func(tx pgx.Tx, p *Proposal) (entry, error) {
 		if p.Status == statusSent {
 			return entry{}, conflict("This proposal has already been delivered.")
 		}
@@ -877,6 +913,13 @@ func (a *App) send(w http.ResponseWriter, r *http.Request) error {
 		}
 		if p.LinkDisabled {
 			return entry{}, conflict("The client link is turned off. Turn it on before you send the email.")
+		}
+		var sent int
+		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM events WHERE type='sent' AND outcome='ok' AND detail LIKE 'Email to %' AND created_at > now() - interval '24 hours'`).Scan(&sent); err != nil {
+			return entry{}, err
+		}
+		if sent >= a.cfg.DailyEmailLimit {
+			return entry{}, conflict("The app has reached its limit of %d emails in 24 hours. Share the link yourself, or try again later.", a.cfg.DailyEmailLimit)
 		}
 		if p.sending() {
 			return entry{}, conflict("This proposal is already being sent.")
