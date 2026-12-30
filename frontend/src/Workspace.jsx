@@ -11,7 +11,7 @@ import { Dialog, ErrorNote, Status, useFeedback, useLeaveWarning, useNavigationG
 
 const DONE = {
   generate: 'Draft ready', submit: 'Submitted for approval', approve: 'Approved', changes: 'Changes requested', reopen: 'Reopened for editing',
-  send: 'Email sent', mark: 'Marked as delivered', intake: 'Intake saved', material: 'Supporting material updated', link: 'Client link updated', archive: 'Done',
+  send: 'Email sent', mark: 'Marked as delivered', intake: 'Intake saved', material: 'Supporting material updated', link: 'Client link updated', email: 'Client email saved', hand: 'Draft started from the template', archive: 'Done',
 }
 
 export default function Workspace({ me }) {
@@ -151,7 +151,12 @@ function Proposal({ id, me }) {
         ) : (
           <div className="empty">
             <h2>No draft yet</h2>
-            {canEdit && <button className="primary" disabled={locked} onClick={() => run('generate', '/generate', { body: v })}>Generate proposal</button>}
+            {canEdit && (
+              <>
+                <button className="primary" disabled={locked} onClick={() => run('generate', '/generate', { body: v })}>Generate proposal</button>
+                <button className="link" disabled={locked} onClick={() => run('hand', '/by-hand', { body: v })}>Write it by hand from the template</button>
+              </>
+            )}
           </div>
         )}
       </div>
