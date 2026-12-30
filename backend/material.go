@@ -8,7 +8,10 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/ledongthuc/pdf"
 )
 
 const (
@@ -55,7 +58,7 @@ func readMaterial(name string, data []byte) (Material, error) {
 		if bytes.Contains(data, []byte("/Encrypt")) {
 			return m, badRequest("%s is password-protected. Save an unprotected copy and upload that.", name)
 		}
-		m.Kind, m.Data = "pdf", data
+		m.Kind, m.Data, m.Text = "pdf", data, pdfText(data)
 		return m, nil
 	case ".docx":
 		text, err := docxText(data)
@@ -82,6 +85,37 @@ func readMaterial(name string, data []byte) (Material, error) {
 		return m, badRequest("%s has too much text. Keep it under %d characters.", name, maxText)
 	}
 	return m, nil
+}
+
+// pdfText is only used to check figures; Claude reads the PDF itself. It returns
+// "" for scans and for files the parser cannot handle.
+func pdfText(data []byte) string {
+	done := make(chan string, 1)
+	go func() {
+		defer func() {
+			if recover() != nil { // the parser panics on some damaged files
+				done <- ""
+			}
+		}()
+		r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			done <- ""
+			return
+		}
+		t, err := r.GetPlainText()
+		if err != nil {
+			done <- ""
+			return
+		}
+		b, _ := io.ReadAll(io.LimitReader(t, maxText))
+		done <- strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(string(b), ""), "\x00", ""))
+	}()
+	select {
+	case s := <-done:
+		return s
+	case <-time.After(5 * time.Second):
+		return ""
+	}
 }
 
 func docxText(data []byte) (string, error) {
