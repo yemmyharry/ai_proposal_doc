@@ -20,6 +20,23 @@ export function Figures({ p }) {
 
 const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase()
 
+// The address can change until the proposal is sent. It is not part of the approved text.
+function Recipient({ p, locked, busy, act }) {
+  const now = p.intake.client_email
+  const [email, setEmail] = useState(null) // null while not editing
+  if (email === null)
+    return <div className="recipient"><span>Client email: <b>{now || 'none'}</b></span><button className="link" disabled={locked} onClick={() => setEmail(now)}>{now ? 'Change' : 'Add'}</button></div>
+  return (
+    <form className="stack" onSubmit={async (e) => { e.preventDefault(); if (await act('email', '/client-email', { email })) setEmail(null) }}>
+      <label>Client email<input type="email" autoFocus required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
+      <div className="actions">
+        <button disabled={locked || email.trim() === now}>{busy === 'email' ? 'Saving…' : 'Save email'}</button>
+        <button type="button" className="link" onClick={() => setEmail(null)}>Cancel</button>
+      </div>
+    </form>
+  )
+}
+
 // The one card that says what happens now, for this person and this status.
 export default function NextStep({ p, sales, locked, busy, run, me, editing }) {
   const [note, setNote] = useState('')
@@ -27,7 +44,8 @@ export default function NextStep({ p, sales, locked, busy, run, me, editing }) {
   const { ask } = useFeedback()
   if (p.archived || !p.sections.length) return null
 
-  const act = (label, path, extra) => run(label, path, { body: { version: p.version, ...extra } })
+  const act = (label, path, extra) => run(label, path, { method: label === 'email' ? 'PUT' : 'POST', body: { version: p.version, ...extra } })
+  const recipient = sales && <Recipient {...{ p, locked, busy, act }} />
   const pdf = <a className="button" href={`/api/proposals/${p.id}/pdf`} target="_blank" rel="noreferrer">Open PDF</a>
   const reopen = (
     <button className="link" disabled={locked} onClick={async () => (await ask({ title: 'Reopen for editing?', body: 'It will need approval again, and the client link stops working until then.', yes: 'Reopen' })) && act('reopen', '/reopen')}>
@@ -50,17 +68,18 @@ export default function NextStep({ p, sales, locked, busy, run, me, editing }) {
   )
 
   if (p.status === 'in_review') {
-    const own = same(p.submitted_by, me.user.name)
+    const own = p.submitted_by_id ? p.submitted_by_id === me.user.id : same(p.submitted_by, me.user.name)
     return (
       <section className="card next">
         <h2>{sales ? 'Waiting for approval' : 'Your decision'}</h2>
         <p>Submitted by {p.submitted_by}. The text is locked, and the client cannot see it.</p>
         {!sales && Object.keys(p.outdated).length > 0 && <p className="note warn">The intake changed after some sections were written: {p.sections.filter((s) => p.outdated[s.key]).map((s) => s.title).join(', ')}.</p>}
         {!sales && <Figures p={p} />}
+        {recipient}
         {pdf}
         {sales ? reopen : (
           <>
-            {own && <p className="note warn">You submitted this under the same name, so someone else has to approve it.</p>}
+            {own && <p className="note warn">You submitted this, so someone else has to approve it.</p>}
             <label>Note<textarea rows={3} value={note} maxLength={4000} onChange={(e) => setNote(e.target.value)} placeholder="Required if you request changes" /></label>
             <button className="primary" disabled={locked || own} onClick={() => act('approve', '/approve', { note })}>{busy === 'approve' ? 'Approving…' : 'Approve'}</button>
             <button disabled={locked || !note.trim()} onClick={() => act('changes', '/request-changes', { note })}>Request changes</button>
@@ -74,6 +93,7 @@ export default function NextStep({ p, sales, locked, busy, run, me, editing }) {
       <section className="card next">
         <h2>{sales ? 'Ready to send' : 'Approved'}</h2>
         <p>Approved by {p.approved_by}, {when(p.approved_at)}.{p.review_note && ` “${p.review_note}”`}</p>
+        {recipient}
         {pdf}
         {sales && (
           <>
@@ -110,6 +130,7 @@ export default function NextStep({ p, sales, locked, busy, run, me, editing }) {
       {sales ? (
         <>
           {p.blockers.length > 0 ? <><p>Fix these first:</p><ul>{p.blockers.map((b) => <li key={b}>{b}</li>)}</ul></> : <p>Read it through, then send it to an approver.</p>}
+          {recipient}
           {pdf}
           <button className="primary" disabled={locked || p.blockers.length > 0 || editing > 0} onClick={() => act('submit', '/submit')}>{busy === 'submit' ? 'Submitting…' : 'Submit for approval'}</button>
           {editing > 0 && <small>Save or cancel your open edits first.</small>}
