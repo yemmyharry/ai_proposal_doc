@@ -217,6 +217,7 @@ dialog h2 { font-size: 1.2rem; }
 .client .button { justify-self: end; }
 .client .button.end { justify-self: center; }
 
+.usage { background: #fff; border: 1px solid #d5dde0; border-radius: 8px; padding: 0.7rem 0.9rem; }
 @media (max-width: 960px) {
   .workspace { grid-template: 'head' 'next' 'doc' 'side' / minmax(0, 1fr); }
 }
