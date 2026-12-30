@@ -57,7 +57,7 @@ func contains(known []float64, v float64) bool {
 }
 
 // unsupportedFigures lists money amounts and percentages in the proposal that a
-// person should check, because the intake does not contain them. PDFs are not searched.
+// person should check, because the intake does not contain them.
 func unsupportedFigures(p *Proposal) []figureWarning {
 	var src, notes strings.Builder
 	for _, f := range intakeFields {
