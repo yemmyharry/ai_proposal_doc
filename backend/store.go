@@ -65,14 +65,14 @@ func openStore(ctx context.Context, url string) (*Store, error) {
 
 const proposalCols = `id::text, number, share_token, status, version, intake, gaps, material_used, model,
  created_by, submitted_by, approved_by, approved_at, review_note, delivered_at, delivered_via, delivery_ref,
- last_error, generating_at, sending_at, created_at, updated_at, outdated, archived, link_disabled`
+ last_error, generating_at, sending_at, created_at, updated_at, outdated, archived, link_disabled, submitted_by_id`
 
 func scanProposal(row pgx.Row) (*Proposal, error) {
 	var p Proposal
 	err := row.Scan(&p.ID, &p.Number, &p.ShareToken, &p.Status, &p.Version, &p.Intake, &p.Gaps, &p.MaterialUsed, &p.Model,
 		&p.CreatedBy, &p.SubmittedBy, &p.ApprovedBy, &p.ApprovedAt, &p.ReviewNote, &p.DeliveredAt, &p.DeliveredVia, &p.DeliveryRef,
 		&p.LastError, &p.GeneratingAt, &p.SendingAt, &p.CreatedAt, &p.UpdatedAt,
-		&p.Outdated, &p.Archived, &p.LinkDisabled)
+		&p.Outdated, &p.Archived, &p.LinkDisabled, &p.SubmittedByID)
 	var pgErr *pgconn.PgError
 	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") { // not a uuid
 		return nil, notFound("Proposal not found.")
@@ -297,10 +297,10 @@ func (s *Store) Mutate(ctx context.Context, a Actor, id string, version int, fn 
 		}
 		if _, err := tx.Exec(ctx, `UPDATE proposals SET status=$2, version=version+1, intake=$3, gaps=$4, material_used=$5, model=$6,
 			submitted_by=$7, approved_by=$8, approved_at=$9, review_note=$10, delivered_at=$11, delivered_via=$12, delivery_ref=$13,
-			last_error=$14, generating_at=$15, sending_at=$16, outdated=$17, archived=$18, link_disabled=$19, updated_at=now() WHERE id=$1`,
+			last_error=$14, generating_at=$15, sending_at=$16, outdated=$17, archived=$18, link_disabled=$19, submitted_by_id=$20, updated_at=now() WHERE id=$1`,
 			p.ID, p.Status, p.Intake, p.Gaps, p.MaterialUsed, p.Model, p.SubmittedBy, p.ApprovedBy, p.ApprovedAt, p.ReviewNote,
 			p.DeliveredAt, p.DeliveredVia, p.DeliveryRef, p.LastError, p.GeneratingAt, p.SendingAt,
-			p.Outdated, p.Archived, p.LinkDisabled); err != nil {
+			p.Outdated, p.Archived, p.LinkDisabled, p.SubmittedByID); err != nil {
 			return err
 		}
 		if e.Type == "" {
