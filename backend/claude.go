@@ -248,10 +248,13 @@ func describeClaudeError(err error) error {
 	var api *anthropic.Error
 	switch {
 	case errors.As(err, &api):
+		if m := strings.ToLower(err.Error()); api.StatusCode == 402 || strings.Contains(m, "credit balance") || strings.Contains(m, "usage limits") {
+			return fmt.Errorf("Claude is out of credit, so it cannot write right now. Nothing was lost. Ask the app owner to add credit in the Claude Console, then try again. You can still write and edit by hand (HTTP %d, request %s)", api.StatusCode, api.RequestID)
+		}
 		hint := "Claude API error"
 		switch api.StatusCode {
 		case 400:
-			hint = "Claude rejected the request (check the model name, credit balance and attached files)"
+			hint = "Claude rejected the request (check the model name and the attached files)"
 		case 401, 403:
 			hint = "Claude rejected the API key. Check ANTHROPIC_API_KEY"
 		case 404:
