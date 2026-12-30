@@ -13,7 +13,7 @@ export function Figures({ p }) {
     <div className="note warn"><div>
       {block('Figures not in the intake or notes', list(false))}
       {block('Figures found only in the notes. Should the client see them?', list(true))}
-      {p.has_pdf_material && <small>Attached PDFs are not searched.</small>}
+      {p.has_unsearched_pdf && <small>An attached PDF could not be searched, so check it yourself.</small>}
     </div></div>
   )
 }
