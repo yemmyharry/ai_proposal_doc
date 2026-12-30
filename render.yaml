@@ -33,3 +33,5 @@ services:
         value: claude-opus-5-6
       - key: DAILY_CLAUDE_LIMIT
         value: "100"
+      - key: DAILY_CLAUDE_BUDGET_USD
+        value: "2"
