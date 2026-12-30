@@ -7,7 +7,11 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,7 +25,18 @@ var schemaSQL string
 type Store struct{ db *pgxpool.Pool }
 
 func openStore(ctx context.Context, url string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(url, "pool_max_conns") {
+		cfg.MaxConns = 10 // per instance; small Postgres plans allow about 100 in total
+	}
+	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		_, err := c.Exec(ctx, `SET statement_timeout='30s'; SET lock_timeout='10s'; SET idle_in_transaction_session_timeout='60s'`)
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +50,14 @@ func openStore(ctx context.Context, url string) (*Store, error) {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	if _, err := pool.Exec(ctx, schemaSQL); err != nil {
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// Instances that start together take turns, and a large index may take a while.
+		if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout=0; SET LOCAL lock_timeout='60s'; SELECT pg_advisory_xact_lock(7311001)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, schemaSQL)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	return &Store{pool}, nil
@@ -91,7 +113,7 @@ func loadChildren(ctx context.Context, q querier, p *Proposal) error {
 			p.Sections = append(p.Sections, s)
 		}
 	}
-	rows, err = q.Query(ctx, `SELECT id::text, name, kind, size, text, data FROM materials WHERE proposal_id=$1 ORDER BY created_at, id`, p.ID)
+	rows, err = q.Query(ctx, `SELECT id::text, name, kind, size, text FROM materials WHERE proposal_id=$1 ORDER BY created_at, id`, p.ID)
 	if err != nil {
 		return err
 	}
@@ -99,12 +121,23 @@ func loadChildren(ctx context.Context, q querier, p *Proposal) error {
 	p.Materials = []Material{}
 	for rows.Next() {
 		var m Material
-		if err := rows.Scan(&m.ID, &m.Name, &m.Kind, &m.Size, &m.Text, &m.Data); err != nil {
+		if err := rows.Scan(&m.ID, &m.Name, &m.Kind, &m.Size, &m.Text); err != nil {
 			return err
 		}
 		p.Materials = append(p.Materials, m)
 	}
 	return rows.Err()
+}
+
+// loadFiles fetches the uploaded files themselves. They can be 15 MB, so only
+// the steps that need them (asking Claude, making a copy) load them.
+func loadFiles(ctx context.Context, q querier, p *Proposal) error {
+	for i := range p.Materials {
+		if err := q.QueryRow(ctx, `SELECT data FROM materials WHERE id=$1`, p.Materials[i].ID).Scan(&p.Materials[i].Data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Get(ctx context.Context, id string) (*Proposal, error) {
@@ -124,8 +157,24 @@ func (s *Store) GetShared(ctx context.Context, token string) (*Proposal, error) 
 	return p, loadChildren(ctx, s.db, p)
 }
 
-func (s *Store) List(ctx context.Context) ([]*Proposal, error) {
-	rows, err := s.db.Query(ctx, `SELECT `+proposalCols+` FROM proposals ORDER BY updated_at DESC`)
+// listWhere maps each tab in the list to its rows.
+var listWhere = map[string]string{
+	"open":      "NOT archived",
+	"writing":   "NOT archived AND status IN ('draft','changes_requested')",
+	"in_review": "NOT archived AND status='in_review'",
+	"approved":  "NOT archived AND status='approved'",
+	"sent":      "NOT archived AND status='sent'",
+	"archived":  "archived",
+}
+
+// List returns the newest proposals in a tab. Every word must match.
+func (s *Store) List(ctx context.Context, tab, search string, limit int) ([]*Proposal, error) {
+	where, args := listWhere[tab], []any{limit}
+	for _, w := range strings.Fields(strings.ToLower(search)) {
+		args = append(args, w)
+		where += fmt.Sprintf(" AND strpos(search, $%d) > 0", len(args))
+	}
+	rows, err := s.db.Query(ctx, `SELECT `+proposalCols+` FROM proposals WHERE `+where+` ORDER BY updated_at DESC, id LIMIT $1`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +188,45 @@ func (s *Store) List(ctx context.Context) ([]*Proposal, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) Counts(ctx context.Context) (map[string]int, error) {
+	out, cols := map[string]int{}, []string{}
+	tabs := slices.Sorted(maps.Keys(listWhere))
+	for _, t := range tabs {
+		cols = append(cols, "count(*) FILTER (WHERE "+listWhere[t]+")")
+	}
+	n := make([]int, len(tabs))
+	dest := make([]any, len(tabs))
+	for i := range n {
+		dest[i] = &n[i]
+	}
+	if err := s.db.QueryRow(ctx, `SELECT `+strings.Join(cols, ",")+` FROM proposals`).Scan(dest...); err != nil {
+		return nil, err
+	}
+	for i, t := range tabs {
+		out[t] = n[i]
+	}
+	return out, nil
+}
+
+// Each visits every proposal without holding them all in memory.
+func (s *Store) Each(ctx context.Context, fn func(*Proposal) error) error {
+	rows, err := s.db.Query(ctx, `SELECT `+proposalCols+` FROM proposals ORDER BY number DESC`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		p, err := scanProposal(rows)
+		if err != nil {
+			return err
+		}
+		if err := fn(p); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 type entry struct{ Type, Detail string }
@@ -282,11 +370,15 @@ func (s *Store) Fail(ctx context.Context, a Actor, id, typ string, cause error) 
 	}
 }
 
-func (s *Store) Events(ctx context.Context, id string, limit int) ([]Event, error) {
+func (s *Store) Events(ctx context.Context, id string, limit int, failedOnly bool) ([]Event, error) {
+	var pid *string
+	if id != "" {
+		pid = &id
+	}
 	rows, err := s.db.Query(ctx, `SELECT e.id, e.proposal_id::text, coalesce(p.number,0), coalesce(p.intake->>'company_name',''),
 		e.type, e.outcome, e.actor, e.role, e.detail, e.request_id, e.created_at
 		FROM events e LEFT JOIN proposals p ON p.id=e.proposal_id
-		WHERE $1='' OR e.proposal_id::text=$1 ORDER BY e.id DESC LIMIT $2`, id, limit)
+		WHERE ($1::uuid IS NULL OR e.proposal_id=$1) AND (NOT $3 OR e.outcome='failed') ORDER BY e.id DESC LIMIT $2`, pid, limit, failedOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -304,10 +396,4 @@ func (s *Store) Events(ctx context.Context, id string, limit int) ([]Event, erro
 		out = append(out, e)
 	}
 	return out, rows.Err()
-}
-
-// ClaudeCallsToday backs the daily cap that protects the API budget.
-func (s *Store) ClaudeCallsToday(ctx context.Context) (n int, err error) {
-	err = s.db.QueryRow(ctx, `SELECT count(*) FROM events WHERE type IN ('generated','section_regenerated') AND created_at > now() - interval '24 hours'`).Scan(&n)
-	return
 }
