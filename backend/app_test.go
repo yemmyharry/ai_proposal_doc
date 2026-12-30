@@ -85,8 +85,11 @@ func setup(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(store.db.Close)
+	if _, err := store.db.Exec(context.Background(), `DELETE FROM login_failures; DELETE FROM claude_calls`); err != nil {
+		t.Fatal(err)
+	}
 	h.app = newApp(Config{BaseURL: "http://app.test", SessionSecret: strings.Repeat("s", 32), SalesCode: "sales-code", ApproveCode: "approve-code",
-		AnthropicKey: "test", Model: "claude-opus-5-6", BrevoKey: "test", BrevoURL: stub.URL + "/mail", EmailFrom: "sales@koya.test", DailyClaudeLimit: 1 << 30}, store)
+		AnthropicKey: "test", Model: "claude-opus-5-6", BrevoKey: "test", BrevoURL: stub.URL + "/mail", EmailFrom: "sales@koya.test", DailyClaudeLimit: 1 << 30, DailyClaudeBudget: 1e9}, store)
 	srv := httptest.NewServer(h.app.routes())
 	t.Cleanup(srv.Close)
 	h.url = srv.URL
