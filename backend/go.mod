@@ -7,6 +7,7 @@ require (
 	github.com/go-pdf/fpdf v0.9.0
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/ledongthuc/pdf v0.0.0-20261209143936-5d80f2d4399e
+	golang.org/x/crypto v0.62.0
 	golang.org/x/image v0.49.0
 )
 
