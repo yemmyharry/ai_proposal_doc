@@ -88,27 +88,38 @@ function useFetch(path) {
   return state
 }
 
+const PAGE = 50
+const usd = (n) => `$${n.toFixed(2)}`
 const FILTERS = [
-  ['open', 'Active', (p) => !p.archived],
-  ['writing', 'To finish', (p) => !p.archived && ['draft', 'changes_requested'].includes(p.status)],
-  ['in_review', 'Waiting for approval', (p) => !p.archived && p.status === 'in_review'],
-  ['approved', 'Ready to send', (p) => !p.archived && p.status === 'approved'],
-  ['sent', 'Delivered', (p) => !p.archived && p.status === 'sent'],
-  ['archived', 'Archived', (p) => p.archived],
+  ['open', 'Active'],
+  ['writing', 'To finish'],
+  ['in_review', 'Waiting for approval'],
+  ['approved', 'Ready to send'],
+  ['sent', 'Delivered'],
+  ['archived', 'Archived'],
 ]
 
+function More({ data, limit, onMore }) {
+  if (!data?.more) return null
+  if (limit >= 1000) return <p className="muted">Only the newest 1,000 are shown. Search or filter to narrow it down.</p>
+  return <p><button onClick={onMore}>Show more</button></p>
+}
+
 function List({ sales }) {
-  const { data, error } = useFetch('/proposals')
   const go = useNavigate()
   const [filter, setFilter] = useState(sales ? 'open' : 'in_review')
   const [q, setQ] = useState('')
-  const all = data || []
-  const match = FILTERS.find((f) => f[0] === filter)[2]
-  const words = q.toLowerCase().split(/\s+/).filter(Boolean)
-  const rows = all.filter((p) => {
-    const text = [p.ref, p.intake.company_name, p.intake.client_name, p.intake.salesperson_name].join(' ').toLowerCase()
-    return match(p) && words.every((w) => text.includes(w))
-  })
+  const [search, setSearch] = useState('')
+  const [limit, setLimit] = useState(PAGE)
+  // Search on the server, once typing pauses.
+  useEffect(() => {
+    const t = setTimeout(() => { setSearch(q.trim()); setLimit(PAGE) }, 250)
+    return () => clearTimeout(t)
+  }, [q])
+  const { data, error } = useFetch('/proposals?' + new URLSearchParams({ tab: filter, q: search, limit }))
+  const counts = data?.counts || {}
+  const rows = data?.items || []
+  const total = (counts.open || 0) + (counts.archived || 0)
   return (
     <main className="page">
       <header className="head">
@@ -117,25 +128,25 @@ function List({ sales }) {
       </header>
       <ErrorNote error={error} />
       {!data && !error && <p className="loading">Loading…</p>}
-      {data && all.length === 0 && (
+      {data && total === 0 && (
         <div className="empty">
           <h2>No proposals yet</h2>
           <p className="muted">{sales ? 'Start with the notes from your last discovery call.' : 'Proposals appear here when a salesperson submits them.'}</p>
           {sales && <Link className="button primary" to="/new">Create the first one</Link>}
         </div>
       )}
-      {all.length > 0 && (
+      {total > 0 && (
         <>
           <div className="toolbar">
             <div className="tabs" role="group" aria-label="Filter proposals">
-              {FILTERS.map(([k, l, fn]) => (
-                <button key={k} aria-pressed={filter === k} onClick={() => setFilter(k)}>{l} <span>{all.filter(fn).length}</span></button>
+              {FILTERS.map(([k, l]) => (
+                <button key={k} aria-pressed={filter === k} onClick={() => { setFilter(k); setLimit(PAGE) }}>{l} <span>{counts[k]}</span></button>
               ))}
             </div>
-            <input type="search" aria-label="Search proposals" placeholder="Search company, client or reference" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input type="search" aria-label="Search proposals" maxLength="100" placeholder="Search company, client or reference" value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
           {rows.length === 0 ? (
-            <div className="empty"><p>{q ? `Nothing here matches “${q}”.` : 'Nothing here right now.'}</p></div>
+            <div className="empty"><p>{search ? `Nothing here matches “${search}”.` : 'Nothing here right now.'}</p></div>
           ) : (
             <ul className="rows">
               {rows.map((p) => (
@@ -149,6 +160,7 @@ function List({ sales }) {
               ))}
             </ul>
           )}
+          <More data={data} limit={limit} onMore={() => setLimit(limit + PAGE)} />
         </>
       )}
     </main>
@@ -156,9 +168,11 @@ function List({ sales }) {
 }
 
 function Log() {
-  const { data, error } = useFetch('/log')
   const [failed, setFailed] = useState(false)
-  const rows = (data || []).filter((e) => !failed || e.outcome === 'failed')
+  const [limit, setLimit] = useState(PAGE)
+  const { data, error } = useFetch(`/log?limit=${limit}${failed ? '&failed' : ''}`)
+  const { data: use } = useFetch('/usage')
+  const rows = data?.items || []
   return (
     <main className="page">
       <header className="head">
@@ -167,7 +181,12 @@ function Log() {
       </header>
       <p className="muted">Every action on every proposal, newest first. Failures keep their cause and a request ID.</p>
       <ErrorNote error={error} />
-      <label className="check"><input type="checkbox" checked={failed} onChange={(e) => setFailed(e.target.checked)} /> Failures only</label>
+      {use && (
+        <p className="usage">
+          <b>Claude cost:</b> about {usd(use.day.cost_usd)} of the {usd(use.budget_usd)} limit in the last 24 hours, and {usd(use.month.cost_usd)} in 30 days ({use.month.calls} {use.month.calls === 1 ? 'request' : 'requests'}).
+        </p>
+      )}
+      <label className="check"><input type="checkbox" checked={failed} onChange={(e) => { setFailed(e.target.checked); setLimit(PAGE) }} /> Failures only</label>
       {data && rows.length === 0 && <div className="empty"><p>{failed ? 'No failures logged.' : 'Nothing logged yet.'}</p></div>}
       {rows.length > 0 && (
         <div className="scroll">
@@ -187,6 +206,7 @@ function Log() {
           </table>
         </div>
       )}
+      <More data={data} limit={limit} onMore={() => setLimit(limit + PAGE)} />
     </main>
   )
 }
