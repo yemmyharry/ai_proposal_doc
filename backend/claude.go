@@ -53,7 +53,7 @@ type Writer struct {
 
 func newWriter(cfg Config) *Writer {
 	return &Writer{
-		client: anthropic.NewClient(option.WithAPIKey(cfg.AnthropicKey), option.WithRequestTimeout(100*time.Second), option.WithMaxRetries(2)),
+		client: anthropic.NewClient(option.WithAPIKey(cfg.AnthropicKey), option.WithRequestTimeout(100*time.Second), option.WithMaxRetries(1)),
 		model:  cfg.Model,
 		ready:  cfg.AnthropicKey != "",
 	}
@@ -101,7 +101,9 @@ func brief(p *Proposal) []anthropic.BetaContentBlockParamUnion {
 		b.OfDocument.Title = anthropic.String(m.Name)
 		blocks = append(blocks, b)
 	}
-	intake, _ := json.MarshalIndent(p.Intake, "", "  ")
+	in := p.Intake
+	in.DateOfCall = longDate(in.DateOfCall) // Claude copies dates as given
+	intake, _ := json.MarshalIndent(in, "", "  ")
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "<intake>\n%s\n</intake>\n", intake)
 	if blank := p.Intake.blankFields(); len(blank) > 0 {
@@ -119,7 +121,7 @@ func brief(p *Proposal) []anthropic.BetaContentBlockParamUnion {
 	return append(blocks, anthropic.NewBetaTextBlock(sb.String()))
 }
 
-func (w *Writer) Draft(ctx context.Context, p *Proposal) (*draftResult, error) {
+func (w *Writer) Draft(ctx context.Context, p *Proposal, u *Usage) (*draftResult, error) {
 	props := map[string]any{"gaps": gapsSchema(), "material_used": map[string]any{
 		"type": "array", "items": str("One specific detail taken from the supporting material and where it was used"),
 	}}
@@ -127,7 +129,7 @@ func (w *Writer) Draft(ctx context.Context, p *Proposal) (*draftResult, error) {
 		props[d.Key] = str("Content of the " + d.Title + " section")
 	}
 	blocks := append(brief(p), anthropic.NewBetaTextBlock("Write the full proposal. Leave material_used empty if there is no supporting material."))
-	raw, model, err := w.call(ctx, blocks, object(props))
+	raw, model, err := w.call(ctx, blocks, object(props), 16000, u)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +154,7 @@ func (w *Writer) Draft(ctx context.Context, p *Proposal) (*draftResult, error) {
 	return res, nil
 }
 
-func (w *Writer) Section(ctx context.Context, p *Proposal, key, instruction string) (string, []Gap, error) {
+func (w *Writer) Section(ctx context.Context, p *Proposal, key, instruction string, u *Usage) (string, []Gap, error) {
 	title, _ := sectionTitle(key)
 	var sb strings.Builder
 	sb.WriteString("This is the current proposal, including the salesperson's edits:\n<proposal>\n")
@@ -166,7 +168,7 @@ func (w *Writer) Section(ctx context.Context, p *Proposal, key, instruction stri
 		sb.WriteString("\nThe salesperson wants a fresh version that is clearer and more specific.\n")
 	}
 	raw, _, err := w.call(ctx, append(brief(p), anthropic.NewBetaTextBlock(sb.String())),
-		object(map[string]any{"content": str("The new section content"), "gaps": gapsSchema()}))
+		object(map[string]any{"content": str("The new section content"), "gaps": gapsSchema()}), 8000, u)
 	if err != nil {
 		return "", nil, err
 	}
@@ -191,21 +193,21 @@ func (w *Writer) Section(ctx context.Context, p *Proposal, key, instruction stri
 
 var errSchema = errors.New("Claude's response did not match the required structure")
 
-func (w *Writer) call(ctx context.Context, blocks []anthropic.BetaContentBlockParamUnion, schema map[string]any) ([]byte, string, error) {
+func (w *Writer) call(ctx context.Context, blocks []anthropic.BetaContentBlockParamUnion, schema map[string]any, maxTokens int64, u *Usage) ([]byte, string, error) {
 	if !w.ready {
 		return nil, "", errors.New("ANTHROPIC_API_KEY is not set on the server")
 	}
-	raw, model, err := w.once(ctx, blocks, schema)
+	raw, model, err := w.once(ctx, blocks, schema, maxTokens, u)
 	if errors.Is(err, errSchema) { // resending can succeed
-		raw, model, err = w.once(ctx, blocks, schema)
+		raw, model, err = w.once(ctx, blocks, schema, maxTokens, u)
 	}
 	return raw, model, err
 }
 
-func (w *Writer) once(ctx context.Context, blocks []anthropic.BetaContentBlockParamUnion, schema map[string]any) ([]byte, string, error) {
+func (w *Writer) once(ctx context.Context, blocks []anthropic.BetaContentBlockParamUnion, schema map[string]any, maxTokens int64, u *Usage) ([]byte, string, error) {
 	msg, err := w.client.Beta.Messages.New(ctx, anthropic.BetaMessageNewParams{
 		Model:     w.model,
-		MaxTokens: 16000,
+		MaxTokens: maxTokens,
 		System:    []anthropic.BetaTextBlockParam{{Text: systemPrompt}},
 		Messages:  []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(blocks...)},
 		OutputConfig: anthropic.BetaOutputConfigParam{
@@ -217,8 +219,11 @@ func (w *Writer) once(ctx context.Context, blocks []anthropic.BetaContentBlockPa
 		Betas:     []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01},
 	})
 	if err != nil {
+		var api *anthropic.Error
+		u.Unknown = u.Unknown || !errors.As(err, &api)
 		return nil, "", describeClaudeError(err)
 	}
+	u.add(string(msg.Model), msg.Usage)
 	switch msg.StopReason {
 	case anthropic.BetaStopReasonEndTurn:
 	case "schema_enforcement_failed":
