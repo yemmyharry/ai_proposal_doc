@@ -75,14 +75,17 @@ func (m *Mailer) Send(ctx context.Context, e Email, link string) (string, error)
 		Name  string `json:"name,omitempty"`
 		Email string `json:"email"`
 	}
-	body, err := json.Marshal(map[string]any{
+	msg := map[string]any{
 		"sender":      person{"Koya Talent", m.from},
 		"to":          []person{{e.ToName, e.To}},
 		"subject":     e.Subject,
 		"textContent": e.Text,
 		"htmlContent": e.html(link),
-		"attachment":  []map[string]string{{"name": e.Filename, "content": base64.StdEncoding.EncodeToString(e.PDF)}},
-	})
+	}
+	if e.Filename != "" {
+		msg["attachment"] = []map[string]string{{"name": e.Filename, "content": base64.StdEncoding.EncodeToString(e.PDF)}}
+	}
+	body, err := json.Marshal(msg)
 	if err != nil {
 		return "", err
 	}
