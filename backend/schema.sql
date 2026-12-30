@@ -124,3 +124,15 @@ ALTER TABLE proposals ADD COLUMN IF NOT EXISTS search text GENERATED ALWAYS AS (
 CREATE INDEX IF NOT EXISTS proposals_tab_idx ON proposals (archived, status);
 CREATE INDEX IF NOT EXISTS proposals_recent_idx ON proposals (updated_at DESC, id);
 CREATE INDEX IF NOT EXISTS events_failed_idx ON events (id DESC) WHERE outcome = 'failed';
+
+CREATE TABLE IF NOT EXISTS users (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email         text NOT NULL UNIQUE,
+  name          text NOT NULL,
+  role          text NOT NULL CHECK (role IN ('salesperson','approver')),
+  password_hash text NOT NULL,
+  active        boolean NOT NULL DEFAULT true,
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+-- Empty on proposals submitted before accounts existed.
+ALTER TABLE proposals ADD COLUMN IF NOT EXISTS submitted_by_id text NOT NULL DEFAULT '';
