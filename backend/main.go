@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -19,6 +21,8 @@ type Config struct {
 	AnthropicKey, Model                   string
 	BrevoKey, BrevoURL, EmailFrom         string
 	DailyClaudeLimit                      int
+	DailyClaudeBudget                     float64 // US dollars
+	ClientIPHeader                        string
 }
 
 func env(key, def string) string {
@@ -28,6 +32,22 @@ func env(key, def string) string {
 	return def
 }
 
+// publicURL is the address clients use. Links in emails are built from it.
+func publicURL(port string) string {
+	u := env("APP_BASE_URL", env("RENDER_EXTERNAL_URL", env("RAILWAY_PUBLIC_DOMAIN", "http://localhost:"+port)))
+	if !strings.Contains(u, "://") {
+		u = "https://" + u
+	}
+	return strings.TrimRight(u, "/")
+}
+
+func isLocal(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == "localhost" || strings.HasPrefix(host, "127.") || host == "::1"
+}
+
 func loadConfig() (Config, error) {
 	c := Config{
 		Port: env("PORT", "8080"), DatabaseURL: env("DATABASE_URL", ""), StaticDir: env("STATIC_DIR", "../frontend/dist"),
@@ -35,7 +55,23 @@ func loadConfig() (Config, error) {
 		AnthropicKey: env("ANTHROPIC_API_KEY", ""), Model: env("CLAUDE_MODEL", "claude-opus-5-6"),
 		BrevoKey: env("BREVO_API_KEY", ""), BrevoURL: env("BREVO_API_URL", "https://api.brevo.com/v3/smtp/email"), EmailFrom: env("EMAIL_FROM", ""),
 	}
-	c.BaseURL = strings.TrimRight(env("APP_BASE_URL", env("RENDER_EXTERNAL_URL", "http://localhost:"+c.Port)), "/")
+	c.BaseURL = publicURL(c.Port)
+	if u, err := url.Parse(c.BaseURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return c, errors.New("APP_BASE_URL must be a full address, such as https://proposals.example.com")
+	}
+	// The proxy header that carries the visitor's real address, where visitors cannot forge it.
+	switch {
+	case os.Getenv("RAILWAY_ENVIRONMENT_NAME") != "" || os.Getenv("RAILWAY_ENVIRONMENT") != "":
+		c.ClientIPHeader = "X-Real-IP"
+	case os.Getenv("RENDER") != "":
+		c.ClientIPHeader = "CF-Connecting-IP"
+	}
+	c.ClientIPHeader = env("CLIENT_IP_HEADER", c.ClientIPHeader)
+	budget, err := strconv.ParseFloat(env("DAILY_CLAUDE_BUDGET_USD", "2"), 64)
+	if err != nil || budget < 0 || budget != budget {
+		return c, errors.New("DAILY_CLAUDE_BUDGET_USD must be a number, such as 2")
+	}
+	c.DailyClaudeBudget = budget
 	n, err := strconv.Atoi(env("DAILY_CLAUDE_LIMIT", "100"))
 	if err != nil {
 		return c, errors.New("DAILY_CLAUDE_LIMIT must be a number")
