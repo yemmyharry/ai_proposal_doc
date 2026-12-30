@@ -23,6 +23,8 @@ type Config struct {
 	DailyClaudeLimit                      int
 	DailyClaudeBudget                     float64 // US dollars
 	ClientIPHeader                        string
+	OpenSignup                            bool // anyone may create an account, without an invite code
+	DailyEmailLimit                       int
 }
 
 func env(key, def string) string {
@@ -72,6 +74,12 @@ func loadConfig() (Config, error) {
 		return c, errors.New("DAILY_CLAUDE_BUDGET_USD must be a number, such as 2")
 	}
 	c.DailyClaudeBudget = budget
+	c.OpenSignup = env("OPEN_SIGNUP", "false") == "true"
+	mails, err := strconv.Atoi(env("DAILY_EMAIL_LIMIT", "50"))
+	if err != nil {
+		return c, errors.New("DAILY_EMAIL_LIMIT must be a number")
+	}
+	c.DailyEmailLimit = mails
 	n, err := strconv.Atoi(env("DAILY_CLAUDE_LIMIT", "100"))
 	if err != nil {
 		return c, errors.New("DAILY_CLAUDE_LIMIT must be a number")
@@ -82,8 +90,9 @@ func loadConfig() (Config, error) {
 		return c, errors.New("DATABASE_URL is required")
 	case len(c.SessionSecret) < 32:
 		return c, errors.New("SESSION_SECRET must be at least 32 characters")
+	case c.OpenSignup:
 	case len(c.SalesCode) < 8 || len(c.ApproveCode) < 8:
-		return c, errors.New("SALES_ACCESS_CODE and APPROVER_ACCESS_CODE must be at least 8 characters")
+		return c, errors.New("SALES_ACCESS_CODE and APPROVER_ACCESS_CODE must be at least 8 characters, unless OPEN_SIGNUP is true")
 	case c.SalesCode == c.ApproveCode:
 		return c, errors.New("SALES_ACCESS_CODE and APPROVER_ACCESS_CODE must differ")
 	}
